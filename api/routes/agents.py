@@ -1,7 +1,7 @@
 """Agent CRUD endpoints for the OpenAgents platform."""
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 from datetime import datetime
 
@@ -12,22 +12,25 @@ router = APIRouter(prefix="/agents", tags=["agents"])
 
 
 class AgentCreate(BaseModel):
-    name: str  # BUG: No validation — name can contain SQL injection, XSS, or be empty
-    description: Optional[str] = None
-    model_type: str = "gpt-4"
+    name: str = Field(..., min_length=1, max_length=128)
+    description: Optional[str] = Field(None, max_length=2000)
+    model_type: str = Field("gpt-4", min_length=1, max_length=64)
     config: Optional[dict] = None
 
 
 class AgentUpdate(BaseModel):
-    name: Optional[str] = None
-    description: Optional[str] = None
+    name: Optional[str] = Field(None, min_length=1, max_length=128)
+    description: Optional[str] = Field(None, max_length=2000)
     config: Optional[dict] = None
 
 
 @router.post("/")
 async def create_agent(agent: AgentCreate, user=Depends(get_current_user), db=Depends(get_db)):
+    clean_name = agent.name.strip()
+    if not clean_name:
+        raise HTTPException(status_code=422, detail="Agent name must not be blank")
     new_agent = Agent(
-        name=agent.name,
+        name=clean_name,
         description=agent.description,
         model_type=agent.model_type,
         config=agent.config or {},
@@ -49,7 +52,6 @@ async def list_agents(
 ):
     query = db.query(Agent)
     if owner:
-        # BUG: String interpolation in query — vulnerable to SQL injection
         query = query.filter(Agent.owner_id == owner)
     return query.offset(skip).limit(limit).all()
 
@@ -71,18 +73,26 @@ async def update_agent(
         raise HTTPException(status_code=404, detail="Agent not found")
     if agent.owner_id != user["id"]:
         raise HTTPException(status_code=403, detail="Not the owner")
-    for field, value in update.dict(exclude_unset=True).items():
+    updates = update.dict(exclude_unset=True)
+    if "name" in updates:
+        if updates["name"] is None or not updates["name"].strip():
+            raise HTTPException(status_code=422, detail="Agent name must not be blank")
+        updates["name"] = updates["name"].strip()
+    for field, value in updates.items():
         setattr(agent, field, value)
     db.commit()
     return agent
 
 
-# BUG: No authentication — anyone can delete any agent
 @router.delete("/{agent_id}")
-async def delete_agent(agent_id: int, db=Depends(get_db)):
+async def delete_agent(
+    agent_id: int, user=Depends(get_current_user), db=Depends(get_db)
+):
     agent = db.query(Agent).filter(Agent.id == agent_id).first()
     if not agent:
         raise HTTPException(status_code=404, detail="Agent not found")
+    if agent.owner_id != user["id"]:
+        raise HTTPException(status_code=403, detail="Not the owner")
     db.delete(agent)
     db.commit()
     return {"deleted": True}
